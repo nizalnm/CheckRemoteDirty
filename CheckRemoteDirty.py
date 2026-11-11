@@ -9,6 +9,7 @@ import datetime
 import sys
 import io
 import fnmatch
+import re
 from ftplib import FTP_TLS
 
 class Colors:
@@ -46,6 +47,146 @@ def get_file_timestamp(filepath):
     except FileNotFoundError:
         return None
 
+DEFAULT_EXCLUDE_PATTERNS = (
+    '.agent/*',
+    '.agents/*',
+    '.beads/*',
+    '.ralph-tui/*',
+    'tasks/*',
+    '.githooks/*',
+    '.github/*',
+    '.crdignore',
+    '.crd-trash/*',
+    'dev/*',
+    'tests/*',
+    '*/tests/*',
+    'scratch/*',
+    '*.test.php',
+    '*.test.js',
+)
+
+def normalize_rel_pattern(pattern):
+    pat = pattern.strip().replace('\\', '/').strip('"')
+    while pat.startswith('./'):
+        pat = pat[2:]
+    return pat.lstrip('/')
+
+def _has_literal_chars(segment):
+    cleaned = re.sub(r'\[[^\]]*\]|[*?]', '', segment)
+    return any(c.isalnum() for c in cleaned)
+
+def validate_bypass_pattern(raw_pattern, source="CLI"):
+    raw = raw_pattern.strip().replace('\\', '/').strip('"')
+    if any(seg == '..' for seg in raw.split('/')):
+        raise ValueError(f"Invalid path traversal in bypass pattern '{raw_pattern}' ({source}).")
+    pat = normalize_rel_pattern(raw_pattern)
+    if not pat:
+        raise ValueError(f"Empty exclusion bypass pattern in {source}.")
+
+    trimmed = pat.rstrip('/')
+    if not trimmed:
+        raise ValueError(f"Catch-all bypass pattern '{raw_pattern}' is not allowed ({source}).")
+    if pat.endswith('/') and '/' not in trimmed:
+        raise ValueError(
+            f"Bypass pattern '{raw_pattern}' ({source}) is too broad; list a specific file or nested path pattern."
+        )
+
+    has_glob = any(ch in trimmed for ch in ('*', '?', '['))
+    if not has_glob:
+        return pat
+
+    if '/' not in trimmed:
+        raise ValueError(
+            f"Wildcard bypass pattern '{raw_pattern}' ({source}) must target a specific subdirectory path (e.g. 'dev/migrations/*.sql')."
+        )
+    parts = [seg for seg in trimmed.split('/') if seg]
+    if len(parts) < 2 or not _has_literal_chars(parts[0]) or not _has_literal_chars(parts[-1]):
+        raise ValueError(
+            f"Wildcard bypass pattern '{raw_pattern}' ({source}) is too broad; specify concrete leading directory and filename pattern characters."
+        )
+    return pat
+
+def path_matches_pattern(rel_path, pattern):
+    norm = normalize_rel_pattern(rel_path)
+    pat = normalize_rel_pattern(pattern)
+    if not pat:
+        return False
+    if fnmatch.fnmatch(norm, pat):
+        return True
+    pat_dir = pat.rstrip('/')
+    if pat_dir and (norm == pat_dir or norm.startswith(pat_dir + '/')):
+        return True
+    return False
+
+path_matches_exclude = path_matches_pattern
+
+def is_default_ignored(rel_path):
+    return any(path_matches_pattern(rel_path, pat) for pat in DEFAULT_EXCLUDE_PATTERNS)
+
+def load_crdignore(working_dir):
+    exclude_patterns = []
+    include_patterns = []
+    seen_files = set()
+    candidates = [working_dir]
+    git_root = get_git_repo_root(working_dir)
+    if git_root:
+        candidates.append(git_root)
+    for base_dir in candidates:
+        ignore_path = os.path.abspath(os.path.join(base_dir, '.crdignore'))
+        ignore_key = os.path.normcase(ignore_path)
+        if ignore_key in seen_files or not os.path.isfile(ignore_path):
+            continue
+        seen_files.add(ignore_key)
+        try:
+            with open(ignore_path, 'r', encoding='utf-8') as f:
+                for line_no, raw_line in enumerate(f, 1):
+                    line = raw_line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    if line.startswith('!'):
+                        inc = validate_bypass_pattern(line[1:], source=f"{ignore_path}:{line_no}")
+                        include_patterns.append(inc)
+                    else:
+                        exclude_patterns.append(line)
+        except OSError as e:
+            print(f"Warning: could not read {ignore_path}: {e}")
+    return exclude_patterns, include_patterns
+
+def build_exclusion_rules(working_dir, cli_excludes=None, cli_includes=None):
+    repo_excludes, repo_includes = load_crdignore(working_dir)
+    excludes = list(DEFAULT_EXCLUDE_PATTERNS) + repo_excludes
+    for pat in (cli_excludes or []):
+        stripped = (pat or '').strip()
+        if stripped.startswith('!'):
+            raise ValueError(f"Negated pattern '{pat}' is not valid in --exclude; use --include instead.")
+        if stripped:
+            excludes.append(stripped)
+
+    includes = list(repo_includes)
+    for pat in (cli_includes or []):
+        includes.append(validate_bypass_pattern(pat, source="--include"))
+
+    dedup_excludes = list(dict.fromkeys(excludes))
+    dedup_includes = list(dict.fromkeys(includes))
+    return dedup_excludes, dedup_includes
+
+def filter_excluded_paths(paths, exclude_patterns=DEFAULT_EXCLUDE_PATTERNS, include_patterns=()):
+    if not paths:
+        return [], 0, []
+    kept = []
+    skipped = 0
+    bypassed = []
+    for p in paths:
+        is_excluded = any(path_matches_pattern(p, pat) for pat in exclude_patterns)
+        if not is_excluded:
+            kept.append(p)
+        elif any(path_matches_pattern(p, pat) for pat in include_patterns):
+            kept.append(p)
+            bypassed.append(p)
+        else:
+            skipped += 1
+    return kept, skipped, bypassed
+
 def get_git_repo_root(working_dir):
     try:
         result = subprocess.run(
@@ -81,7 +222,16 @@ def adjust_paths_to_working_dir(paths, working_dir):
             adjusted_paths.append(p_norm[len(prefix):])
     return adjusted_paths
 
-def get_git_dirty_files(working_dir):
+def apply_exclusions_with_report(paths, exclude_patterns, include_patterns, label="file(s)", extra_note=""):
+    kept, skipped, bypassed = filter_excluded_paths(paths, exclude_patterns, include_patterns)
+    if skipped:
+        suffix = f" {extra_note}" if extra_note else ""
+        print(f"Excluded {skipped} {label} matching default / .crdignore / --exclude rule(s){suffix}.")
+    if bypassed:
+        print(f"Bypassed exclusions for {len(bypassed)} {label} via explicit include pattern(s): {', '.join(bypassed)}")
+    return kept, skipped, bypassed
+
+def get_git_dirty_files(working_dir, apply_default_filters=True, exclude_patterns=DEFAULT_EXCLUDE_PATTERNS, include_patterns=()):
     """
     Returns a list of relative file paths that are dirty (modified/added) 
     in the git repository at working_dir.
@@ -108,7 +258,11 @@ def get_git_dirty_files(working_dir):
                 path = line[3:].strip('"')
                 dirty_files.append(path)
                 
-        return adjust_paths_to_working_dir(dirty_files, working_dir)
+        adjusted = adjust_paths_to_working_dir(dirty_files, working_dir)
+        if not apply_default_filters:
+            return adjusted
+        kept, _, _ = filter_excluded_paths(adjusted, exclude_patterns, include_patterns)
+        return kept
     except subprocess.CalledProcessError as e:
         print(f"Error running git status: {e.stderr}")
         sys.exit(1)
@@ -177,7 +331,7 @@ def resolve_git_commit(repo_path, commit_ref="HEAD"):
     except subprocess.CalledProcessError:
         return None
 
-def get_files_changed_in_commit(repo_path, commit_hash):
+def get_files_changed_in_commit(repo_path, commit_hash, apply_default_filters=True, exclude_patterns=DEFAULT_EXCLUDE_PATTERNS, include_patterns=()):
     """
     Returns (changed_files, deleted_files) for the specified commit_hash (a
     single commit or an A..B range). changed_files = added/modified/copied,
@@ -213,7 +367,6 @@ def get_files_changed_in_commit(repo_path, commit_hash):
 
         changed_files = []
         deleted_files = []
-        ignore_prefixes = ('.agent/', '.agents/', '.beads/', '.ralph-tui/', 'tasks/')
         for line in result.stdout.splitlines():
             line = line.strip()
             if not line:
@@ -224,16 +377,17 @@ def get_files_changed_in_commit(repo_path, commit_hash):
                 continue
             status, path = parts[0], parts[-1]
             clean_path = path.strip('"')
-            if clean_path.startswith(ignore_prefixes):
-                continue
             if status.startswith('D'):
                 deleted_files.append(clean_path)
             else:
                 changed_files.append(clean_path)
-        return (
-            adjust_paths_to_working_dir(changed_files, repo_path),
-            adjust_paths_to_working_dir(deleted_files, repo_path)
-        )
+        changed_rel = adjust_paths_to_working_dir(changed_files, repo_path)
+        deleted_rel = adjust_paths_to_working_dir(deleted_files, repo_path)
+        if not apply_default_filters:
+            return changed_rel, deleted_rel
+        kept_changed, _, _ = filter_excluded_paths(changed_rel, exclude_patterns, include_patterns)
+        kept_deleted, _, _ = filter_excluded_paths(deleted_rel, exclude_patterns, include_patterns)
+        return kept_changed, kept_deleted
     except subprocess.CalledProcessError as e:
         print(f"Error getting files from commit {commit_hash}: {e.stderr}")
         return [], []
@@ -1293,7 +1447,8 @@ def main():
     parser.add_argument("--gitCommitHash", "--gitcommithash", dest="gitCommitHash", help="Optional. The git commit hash (or ref) to compare against. Defaults to 'HEAD'.")
     parser.add_argument("--vsGitListHash", "--vsgitlisthash", dest="vsGitListHash", help="Optional. A second git commit hash to derive the list of files to be checked. If provided, the reference content will still be pulled from --gitCommitHash (or HEAD).")
     parser.add_argument("--gitBaselineHash", "--gitbaselinehash", dest="gitBaselineHash", help="Optional. Treat this git commit as the 'expected' state of the remote server. If a remote file matches this version, it is considered safe to overwrite (changes are clean).")
-    parser.add_argument("--exclude", "--Exclude", dest="exclude", action="append", default=[], help="Glob pattern (fnmatch-style, matched against the git-relative path) to drop from the file list before any FTP check/deploy. Repeatable. Files still stay tracked in git - this only skips them for this tool's remote comparison/deploy, on top of the fixed .agent(s)//.beads//.ralph-tui//tasks/ exclusion in get_files_changed_in_commit().")
+    parser.add_argument("--exclude", "--Exclude", dest="exclude", action="append", default=[], help="Glob pattern (fnmatch-style, matched against the git-relative path) to add on top of CRD's always-enforced default exclusions and .crdignore. Repeatable.")
+    parser.add_argument("--include", "--Include", dest="include", action="append", default=[], help="Specifically listed path pattern (exact path or concrete subdirectory glob, e.g. 'dev/migrations/*.sql') to bypass enforced exclusions. Repeatable. Catch-all wildcards like '*' or 'dev/*' are rejected.")
     parser.add_argument("--pruneDeleted", "--prunedeleted", dest="pruneDeleted", action="store_true", help="If set (with --vsGit + --vsGitListHash or --gitCommitHash), offers paths git shows as deleted for quarantine into .crd-trash/ on the remote, after the normal upload pass. Off by default - deletions are only ever reported, never acted on, unless this is explicitly passed. See docs/deletion-support-proposal.md.")
     parser.add_argument("--olderThanDays", "--olderthandays", dest="olderThanDays", type=int, default=30, help="For --purgeTrash: only consider quarantine batches at least this many days old. Default 30.")
     parser.add_argument("--yes", dest="yes", action="store_true", help="For --purgeTrash only: actually perform the permanent purge instead of a dry-run listing. Has no effect on any other mode - the quarantine (soft-delete) confirmation always requires typing back the file count, with no bypass.")
@@ -1303,6 +1458,14 @@ def main():
 
     if not os.path.isdir(working_dir):
         print(f"Error: Working directory {working_dir} does not exist.")
+        sys.exit(1)
+
+    try:
+        effective_excludes, effective_includes = build_exclusion_rules(
+            working_dir, cli_excludes=args.exclude, cli_includes=args.include
+        )
+    except ValueError as e:
+        print(f"{Colors.FAIL}Error in exclusion/bypass pattern: {e}{Colors.ENDC}")
         sys.exit(1)
 
     # Deletion-support standalone modes (restore / purge) - handled up front,
@@ -1323,10 +1486,22 @@ def main():
     if args.vsGit:
         if args.vsGitListHash:
             print(f"Scanning for files changed in commit {args.vsGitListHash}...")
-            dirty_files, deleted_files = get_files_changed_in_commit(working_dir, args.vsGitListHash)
+            dirty_files, deleted_files = get_files_changed_in_commit(
+                working_dir, args.vsGitListHash, apply_default_filters=False
+            )
+            dirty_files, _, _ = apply_exclusions_with_report(
+                dirty_files, effective_excludes, effective_includes
+            )
+            deleted_files, _, _ = apply_exclusions_with_report(
+                deleted_files, effective_excludes, effective_includes,
+                label="deleted file(s)", extra_note="(never a prune candidate)"
+            )
         else:
             print(f"Scanning for dirty files in {working_dir}...")
-            dirty_files = get_git_dirty_files(working_dir)
+            dirty_files = get_git_dirty_files(working_dir, apply_default_filters=False)
+            dirty_files, _, _ = apply_exclusions_with_report(
+                dirty_files, effective_excludes, effective_includes
+            )
             
             if not dirty_files and not args.gitCommitHash:
                 print("Local is clean and no --gitCommitHash specified. Defaulting to target=HEAD and baseline=HEAD~1.")
@@ -1342,7 +1517,17 @@ def main():
             # If a specific commit hash is provided, also include changed files from that commit
             if args.gitCommitHash:
                 print(f"Scanning for files changed in commit {args.gitCommitHash}...")
-                commit_files, deleted_files = get_files_changed_in_commit(working_dir, args.gitCommitHash)
+                commit_files, deleted_files = get_files_changed_in_commit(
+                    working_dir, args.gitCommitHash, apply_default_filters=False
+                )
+                commit_files, _, _ = apply_exclusions_with_report(
+                    commit_files, effective_excludes, effective_includes,
+                    label="commit file(s)"
+                )
+                deleted_files, _, _ = apply_exclusions_with_report(
+                    deleted_files, effective_excludes, effective_includes,
+                    label="deleted file(s)", extra_note="(never a prune candidate)"
+                )
 
                 # Add unique files to the list
                 existing_files = set(dirty_files)
@@ -1357,19 +1542,6 @@ def main():
                     print(f"Added {added_count} files from commit {args.gitCommitHash}.")
                 elif not dirty_files:
                     print(f"No changed files found in commit {args.gitCommitHash}.")
-
-        if args.exclude:
-            before_count = len(dirty_files)
-            dirty_files = [f for f in dirty_files if not any(fnmatch.fnmatch(f, pat) for pat in args.exclude)]
-            skipped = before_count - len(dirty_files)
-            if skipped:
-                print(f"Excluded {skipped} file(s) matching --exclude pattern(s): {', '.join(args.exclude)}")
-
-            before_del_count = len(deleted_files)
-            deleted_files = [f for f in deleted_files if not any(fnmatch.fnmatch(f, pat) for pat in args.exclude)]
-            skipped_del = before_del_count - len(deleted_files)
-            if skipped_del:
-                print(f"Excluded {skipped_del} deleted file(s) matching --exclude pattern(s) (never a prune candidate).")
 
         if deleted_files:
             print(f"\n{Colors.WARNING}--- {len(deleted_files)} file(s) deleted in git (not yet reflected on the remote) ---{Colors.ENDC}")
@@ -1439,6 +1611,12 @@ def main():
             print("Error: Hash file not found.")
             sys.exit(1)
         print(f"Loaded {len(affected_files_data)} records.")
+        loaded_paths = [item['path'] for item in affected_files_data if 'path' in item]
+        kept_paths, _, _ = apply_exclusions_with_report(
+            loaded_paths, effective_excludes, effective_includes, label="hash record(s)"
+        )
+        kept_set = set(kept_paths)
+        affected_files_data = [item for item in affected_files_data if item.get('path') in kept_set]
 
     # MODE: updateHashFile
     elif args.updateHashFile:
@@ -1449,7 +1627,10 @@ def main():
         existing_map = {item['path']: item for item in existing_data}
         
         # Get current dirty files
-        dirty_files = get_git_dirty_files(working_dir)
+        dirty_files = get_git_dirty_files(working_dir, apply_default_filters=False)
+        dirty_files, _, _ = apply_exclusions_with_report(
+            dirty_files, effective_excludes, effective_includes
+        )
         
         print(f"\n--- Local Dirty Files (Working Dir) ---")
         # Update map
@@ -1477,7 +1658,11 @@ def main():
                 if 'git_ts' not in existing_map[rel_path]:
                      existing_map[rel_path]['git_ts'] = "N/A"
         
-        affected_files_data = list(existing_map.values())
+        kept_existing, _, _ = apply_exclusions_with_report(
+            list(existing_map.keys()), effective_excludes, effective_includes, label="existing hash record(s)"
+        )
+        kept_existing_set = set(kept_existing)
+        affected_files_data = [item for path, item in existing_map.items() if path in kept_existing_set]
         save_json(args.updateHashFile, affected_files_data)
         print(f"\nUpdated hash file. Total records: {len(affected_files_data)}")
 

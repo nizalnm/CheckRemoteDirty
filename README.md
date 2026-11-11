@@ -198,7 +198,8 @@ A: Likely a line-ending mismatch (Windows CRLF vs Linux LF). Use the included `d
 *   `--vsGitListHash <A..B>`: Derive the file list from a git range instead of the current dirty/`HEAD` state - the only mode that also detects deletions (see below).
 *   `--gitBaselineHash <hash>`: Define a specific "expected" (i.e. safe to be overwritten) remote state.
 *   `--deployOnClean`: Prompts to upload local changes if the remote is "safe."
-*   `--exclude <glob>` (repeatable): Drop matching paths from the file list entirely before any FTP check/deploy/prune. On top of a fixed, non-configurable exclusion for `.agent/`, `.agents/`, `.beads/`, `.ralph-tui/`, `tasks/`.
+*   `--exclude <glob>` (repeatable): Add extra `fnmatch` exclusion patterns on top of CRD's always-enforced default exclusions (`.agent/*`, `.agents/*`, `.beads/*`, `.ralph-tui/*`, `tasks/*`, `.githooks/*`, `.github/*`, `.crdignore`, `.crd-trash/*`, `dev/*`, `tests/*`, `*/tests/*`, `scratch/*`, `*.test.php`, `*.test.js`) and repo `.crdignore` rules across `--vsGit`, `--vsHashFile`, and `--updateHashFile`.
+*   `--include <path-pattern>` (repeatable): Bypass an enforced exclusion only for specifically listed paths or concrete subdirectory patterns (e.g. `dev/migrations/*.sql`). Also supported via `!pattern` lines in `.crdignore`. Catch-all wildcards (like `*`, `*.php`, `dev/`, or `dev/*`) are rejected.
 *   **`--checkSizeOnly`**: Faster, size-only comparison (warning: inaccurate across platforms).
 
 ---
