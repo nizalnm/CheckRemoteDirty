@@ -200,6 +200,7 @@ A: Likely a line-ending mismatch (Windows CRLF vs Linux LF). Use the included `d
 *   `--deployOnClean`: Prompts to upload local changes if the remote is "safe."
 *   `--exclude <glob>` (repeatable): Add extra `fnmatch` exclusion patterns on top of CRD's always-enforced default exclusions (`.agent/*`, `.agents/*`, `.beads/*`, `.ralph-tui/*`, `tasks/*`, `.githooks/*`, `.github/*`, `.crdignore`, `.crd-trash/*`, `dev/*`, `tests/*`, `*/tests/*`, `scratch/*`, `*.test.php`, `*.test.js`) and repo `.crdignore` rules across `--vsGit`, `--vsHashFile`, and `--updateHashFile`.
 *   `--include <path-pattern>` (repeatable): Bypass an enforced exclusion only for specifically listed paths or concrete subdirectory patterns (e.g. `dev/migrations/*.sql`). Also supported via `!pattern` lines in `.crdignore`. Catch-all wildcards (like `*`, `*.php`, `dev/`, or `dev/*`) are rejected.
+*   **Built-in default include:** `dev/db/migrations/*.sql` (primary and `audit-trails/` DB migrations) always bypasses the `dev/*` exclusion, because the live migration runner reads them from the server. Any path containing `tracker` (separate tracker-DB audit/replay records) is omitted from this bypass and stays excluded.
 *   **`--checkSizeOnly`**: Faster, size-only comparison (warning: inaccurate across platforms).
 
 ---

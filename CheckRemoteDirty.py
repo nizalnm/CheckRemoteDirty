@@ -65,6 +65,23 @@ DEFAULT_EXCLUDE_PATTERNS = (
     '*.test.js',
 )
 
+# Paths that are ALWAYS deployed even though a default exclusion (dev/*) would skip them: DB migrations for the primary
+# (dev/db/migrations/*.sql) and the audit DB (dev/db/migrations/audit-trails/*.sql; fnmatch's '*' crosses '/'), because the
+# live migration runner reads them from the server. Files whose path contains any DEFAULT_INCLUDE_OMIT_PATTERNS entry
+# (tracker audit/replay records for the separate tracker DB) never get this bypass and stay excluded.
+DEFAULT_INCLUDE_PATTERNS = (
+    'dev/db/migrations/*.sql',
+)
+DEFAULT_INCLUDE_OMIT_PATTERNS = (
+    '*tracker*',
+)
+
+def default_include_matches(rel_path):
+    norm = normalize_rel_pattern(rel_path).lower()
+    if any(fnmatch.fnmatch(norm, pat) for pat in DEFAULT_INCLUDE_OMIT_PATTERNS):
+        return False
+    return any(fnmatch.fnmatch(norm, pat) for pat in DEFAULT_INCLUDE_PATTERNS)
+
 def normalize_rel_pattern(pattern):
     pat = pattern.strip().replace('\\', '/').strip('"')
     while pat.startswith('./'):
@@ -180,7 +197,7 @@ def filter_excluded_paths(paths, exclude_patterns=DEFAULT_EXCLUDE_PATTERNS, incl
         is_excluded = any(path_matches_pattern(p, pat) for pat in exclude_patterns)
         if not is_excluded:
             kept.append(p)
-        elif any(path_matches_pattern(p, pat) for pat in include_patterns):
+        elif default_include_matches(p) or any(path_matches_pattern(p, pat) for pat in include_patterns):
             kept.append(p)
             bypassed.append(p)
         else:
