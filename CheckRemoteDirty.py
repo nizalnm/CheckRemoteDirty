@@ -10,6 +10,7 @@ import sys
 import io
 import fnmatch
 import re
+from pathlib import PurePosixPath
 from ftplib import FTP_TLS
 
 class Colors:
@@ -480,7 +481,8 @@ def connect_ftp(config):
     Connects to FTP server using config.
     """
     ftp = FTP_TLS()
-    ftp.connect(config['host'], config.get('port', 21))
+    # Socket timeout for control AND data connections: a silently dropped reply must fail fast, not hang the run.
+    ftp.connect(config['host'], config.get('port', 21), timeout=config.get('timeout', 60))
     ftp.login(config['user'], config['password'])
     ftp.prot_p() # Secure data connection
     return ftp
@@ -1445,6 +1447,42 @@ def cmd_purge_trash(ftp_config_path, working_dir, older_than_days, confirm=False
         except Exception:
             pass
 
+def run_predeploy_check(working_dir, args):
+    """Run a project's tracked check against the exact Git tree before FTP."""
+    marker = '.crd-predeploy.json'
+
+    def git(*command, check=True):
+        return subprocess.run(['git', *command], cwd=working_dir, capture_output=True, check=check)
+
+    target = git('rev-parse', '--verify', (args.gitCommitHash or 'HEAD') + '^{commit}').stdout.decode().strip()
+    config = git('show', f'{target}:{marker}', check=False)
+    if config.returncode:
+        if git('cat-file', '-e', f'HEAD:{marker}', check=False).returncode == 0:
+            raise ValueError(f'The deployment commit is missing required {marker}.')
+        return
+
+    if not args.vsGit or not args.vsGitListHash:
+        raise ValueError('This repository requires a committed --vsGitListHash deployment range.')
+    if git('status', '--porcelain', '--untracked-files=no').stdout:
+        raise ValueError('This repository requires a clean tracked worktree for deployment.')
+    if git('rev-parse', 'HEAD').stdout.decode().strip() != target:
+        raise ValueError('Check out the deployment commit before deploying this repository.')
+
+    settings = json.loads(config.stdout)
+    if not isinstance(settings, dict) or not isinstance(settings.get('script'), str):
+        raise ValueError(f'{marker} must name a Python script.')
+    script = settings['script']
+    path = PurePosixPath(script)
+    if path.parts[:2] != ('dev', 'scripts') or '..' in path.parts or path.suffix != '.py' or script != path.as_posix():
+        raise ValueError(f'{marker} must point to a Python script under dev/scripts/.')
+    body = git('show', f'{target}:{script}').stdout
+    print(f'Running repository pre-deploy check: {script}', flush=True)
+    env = os.environ.copy()
+    if args.gitBaselineHash:
+        env['CRD_LINT_BASE'] = git('rev-parse', '--verify', args.gitBaselineHash + '^{commit}').stdout.decode().strip()
+    subprocess.run([sys.executable, '-', '--ref', target], input=body, cwd=working_dir, env=env, check=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="CheckStagingDirty: Check local git dirty state vs remote FTP.")
     
@@ -1494,6 +1532,13 @@ def main():
     if args.purgeTrash:
         cmd_purge_trash(args.ftpConfig, working_dir, args.olderThanDays, confirm=args.yes)
         return
+
+    if args.deployOnClean:
+        try:
+            run_predeploy_check(working_dir, args)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            print(f'Deployment blocked by repository pre-deploy check: {exc}', file=sys.stderr)
+            sys.exit(1)
 
     affected_files_data = []
 

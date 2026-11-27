@@ -72,6 +72,7 @@ import ftplib
 import io
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -515,7 +516,7 @@ def is_known_history_version(ctx, path):
     except Exception:
         return False
     remote = norm(buf.getvalue())
-    revs = sh(['git', 'log', '--format=%H', '-n', '200', ctx.goal, '--', path], ctx.repo).stdout.split()
+    revs = sh(['git', 'log', '--format=%H', '--full-history', '-n', '200', ctx.goal, '--', path], ctx.repo).stdout.split()
     for rev in revs:
         blob = subprocess.run(['git', 'show', '%s:%s' % (rev, path)], capture_output=True, cwd=ctx.repo).stdout
         if norm(blob) == remote:
@@ -670,35 +671,58 @@ def run_passes(args, ctx, cmd, prog, delay, max_delay, wait):
     return 4
 
 
-def read_range_listing(base_cmd, timeout=120):
-    """The files of the range as CRD itself announces them ('Local Dirty Files', printed BEFORE any FTP comparison). The CRD process is killed as soon
-    as its first comparison row appears, so this costs (almost) no FTP transfers - a whole-range comparison in one process dies around its 155th file."""
+def read_range_listing(base_cmd, idle_timeout=DEFAULT_HANG_TIMEOUT_SECONDS):
+    """The files of the range as CRD itself announces them ('Local Dirty Files', printed BEFORE any FTP comparison), or [] unless that list is
+    PROVABLY COMPLETE: CRD's own 'Saved N dirty file records' line follows the list and N must equal the rows read. A partial list must never be
+    returned (the run would finish and move the tag with files missing). No total time limit, only a silence limit (0 = none). The CRD process is
+    killed once that line is read, so this costs no FTP transfers - a whole-range comparison in one process dies around its 155th file."""
     env = dict(os.environ, PYTHONUNBUFFERED='1', PYTHONIOENCODING='utf-8')
     proc = subprocess.Popen(base_cmd, cwd=CRD_ROOT, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
     try:
         proc.stdin.close()
     except OSError:
         pass
-    paths, buf, started, done = [], b'', time.time(), False
-    while not done and time.time() - started < timeout:
+    pieces = queue.Queue()
+
+    def pump():
+        while True:
+            try:
+                piece = os.read(proc.stdout.fileno(), 4096)
+            except OSError:
+                piece = b''
+            pieces.put(piece)
+            if not piece:
+                return
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    paths, buf, announced, why = [], b'', None, 'CRD exited'
+    while announced is None:
         try:
-            piece = os.read(proc.stdout.fileno(), 4096)
-        except OSError:
+            piece = pieces.get(timeout=idle_timeout or None)
+        except queue.Empty:
+            why = 'CRD printed nothing for %ds' % idle_timeout
             break
         if not piece:
             break
         buf += piece
-        while b'\n' in buf:
+        while announced is None and b'\n' in buf:
             raw, buf = buf.split(b'\n', 1)
             text = raw.decode('utf-8', 'replace').rstrip('\r')
             m = re.match(r'^(.*?)\s+\| Git: .* \| Local: ', text)
             if m:
                 paths.append(m.group(1).strip())
-            elif '|' in text and ('MATCH' in text or 'DIFF' in text or 'MISSING' in text):
-                done = True
-                break
+                continue
+            m = re.match(r'Saved (\d+) dirty file records', text)
+            if m:
+                announced = int(m.group(1))
     proc.kill()
     proc.wait()
+    reader.join(timeout=5)
+    if announced is None or announced != len(paths):
+        print('   file listing INCOMPLETE (%d row(s) read, %s): discarded' % (
+            len(paths), why if announced is None else 'CRD saved %d' % announced), flush=True)
+        return []
     return paths
 
 
@@ -722,12 +746,12 @@ def run_chunked(args, ctx, base_cmd, prog, delay, max_delay, wait):
     size = args.chunk
     all_paths = []
     for _ in range(3):
-        all_paths = read_range_listing(base_cmd)
+        all_paths = read_range_listing(base_cmd, prog.hang_timeout)
         if all_paths:
             break
         time.sleep(2)
     if not all_paths:
-        print('STOP: CRD did not announce any file for this range (nothing to deploy, or CRD failed before listing).')
+        print('STOP: no complete file list for this range after 3 tries (nothing to deploy, or CRD failed or stalled while listing). Nothing uploaded, tag not moved.')
         return 3
     prog.files_total = len(all_paths)
     print('range: CRD announced %d file(s); working in chunks of %d' % (len(all_paths), size), flush=True)
