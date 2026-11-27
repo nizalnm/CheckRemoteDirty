@@ -188,6 +188,8 @@ surprise this stage exists to prevent.
 
 ### Stage 1 — Reconcile the whole remote tree against the mirror branch
 
+**Always `git fetch <gitRemote>` BEFORE any Stage 1 scan (standing rule, user 2026-11-09), and reconcile teammate commits first.** Teammates push to `origin/<deployBranch>` (and feature branches) and often deploy straight from their own checkout, so the server drifts from our local branches by exactly their commits. Fetching first lets the scan's orphan/modified lists be explained by known commits instead of looking like unknown drift. Sequence: (1) `git fetch origin`; (2) check `git rev-list --count <deployBranch>..origin/<deployBranch>` and the authors; (3) if ahead, merge `origin/<deployBranch>` into `<deployBranch>` in a throwaway worktree (`git worktree add <path> -b merge-origin-<date> <deployBranch>`; resolve conflicts there; merge back only when clean and the main tree is clean); (4) only then run the Stage 1 scan, and classify each orphan/modified entry as explained-by-merged-commits (compare whitespace-normalized server content to the merged HEAD) or genuinely unknown server-only drift. Do this even when Stage 1's daily gate says skip: the fetch/merge is cheap and changes what Stage 4 will find.
+
 **Gate this stage before running it — it does not run on every deploy by
 default.** Stage 1's full recursive directory listing is expensive relative
 to CRD's own targeted preflight (see below), so the default is once per
@@ -231,7 +233,7 @@ that enforcement is meant to trigger.
 **Speeding up repeat scans with `--mtime-cutoff` (the mtime watermark):** on
 a project where most of the tracked tree is vendored/third-party code that's
 effectively never hand-edited on the server (a large `node_modules`,
-`vendor`, or bundled-plugins tree — see mirosv2's case, ~91% of its tracked
+`vendor`, or bundled-plugins tree — see bigcms's case, ~91% of its tracked
 files), the expensive part of a repeat scan isn't the directory listing, it's
 downloading and comparing the full content of every one of those files over
 and over on every run. The FTP directory listing this stage already does
@@ -362,10 +364,10 @@ remote directory on every run; it only skips downloading content for files
 that haven't moved. When most of a project's tracked tree is vendored/
 third-party code with no `composer.json`/`package.json` to regenerate it
 from (so it's tracked as real source rather than gitignored — verified on
-mirosv2, where this was ~91% of ~48K tracked files), even the listing cost
+bigcms, where this was ~91% of ~48K tracked files), even the listing cost
 dominates. A small PHP scanner, deployed once to the project's own web root,
 moves that walk off the network entirely — verified end-to-end against a
-real production host (mirosv2): a full 8,111-directory walk done *locally on
+real production host (bigcms): a full 8,111-directory walk done *locally on
 the server* completed in ~4.7 seconds, repeatedly, versus a ~2+ hour
 projected FTP walk for the same tree (measured to 55% completion before
 being superseded by this). That's roughly three orders of magnitude, not a
@@ -454,7 +456,7 @@ python <this skill>/scripts/stage1_gate.py --state-file <stage1StateFile> --set-
 
 *`--exclude`/`prune_patterns` vs `--include-root`/`include_roots` — which to
 use:* prefer `--include-root` — same coverage as `--exclude`, far more
-compact input (a real production comparison on mirosv2: 9 touched-set
+compact input (a real production comparison on bigcms: 9 touched-set
 entries vs. 114 exclude patterns for the identical change, with **identical
 results**: same orphans/modified/missing/matched_count, `--include-root` a
 little faster in that run though live network timing isn't a reliable
@@ -892,7 +894,20 @@ skip this stage for that project and say so — but flag to the user that
 Stage 1's orphan counts will then keep including the project's own past
 deploys every time, which is the tradeoff of that choice.
 
+## Stage 6b - Manually include changed files that CRD's built-in exclusions skip (never omit)
+
+**Update 2026-11-23: DB migrations no longer need this step.** `CheckRemoteDirty.py` now has built-in `DEFAULT_INCLUDE_PATTERNS` (`dev/db/migrations/*.sql`, which also covers `dev/db/migrations/audit-trails/*.sql`) that bypass the `dev/*` default exclusion in every mode, minus any path containing `tracker` (`DEFAULT_INCLUDE_OMIT_PATTERNS`, the tracker-DB audit/replay records, which stay excluded). The run prints "Bypassed exclusions for N file(s) via explicit include pattern(s)". Only `dev/scripts/**`, `dev/db/migration_followups_backfill.json` and similar runtime files still need `upload_excluded_paths.py` (pass `--repo` and `--ftp-config` explicitly). The text below predates this.
+
+Since CRD commit 9199255 (2026-11-12) `CheckRemoteDirty.py` always excludes `dev/*`, `tests/*`, `*/tests/*`, `scratch/*`, `*.test.php`, `*.test.js` (plus `.github/*`, `.githooks/*` ...) from every deploy, and `crd_deploy_loop.py` has no `--include` passthrough. A deploy can therefore print "ALL FILES AT GOAL" while files the server needs are missing: on 2026-11-15 the new `dev/db/migrations/*.sql` files and changed `dev/scripts/*.php` were silently left out, and `migrate.php up` had nothing to run.
+
+After EVERY deploy (before the finishing comments), and before telling the user migrations can be run:
+1. List changed files in `<oldTag>..<goal>` that match those exclusions but are needed at runtime: new/changed `dev/db/migrations/*.sql` (not tracker/cleanup audit records), `dev/scripts/**/*.php` (migrate follow-ups, cron/CLI jobs), `dev/db/migration_followups_backfill.json`. Lint/test tooling, baselines and tests stay off the server.
+2. Upload them with `python <this skill>/scripts/upload_excluded_paths.py --base <oldTag commit BEFORE Stage 7 moved it> --goal <goal>` (adjust the file filter for the project). It replaces a server file only when missing or equal to the base version, skips anything the server changed, and reads every upload back.
+3. State the result in the finishing comments. Never claim "migrations are on the server" from the loop's verification alone: it cannot see excluded paths. Check one migration with `verify_deploy.py --files <path>`.
+
 ## Finishing comments: flag any pending live DB migrations
+
+**Ordering rule (do not get this backwards):** a migration can only be run on the live server AFTER its `.sql` file has been deployed there, because the runner (`migrate.php up`) reads the file from the server's own `dev/db/migrations/`. So the order is always: deploy files (code + migration file together) -> THEN run the migration. Never tell the user to "run the migration first, then deploy", and never hold a deploy waiting for a migration that cannot run yet. When the deploy range includes both code that needs a new column/table and its migration, the code and migration file ship in the same deploy; the code is broken for the short window until the user runs the migration right after. Say so plainly in the pre-deploy confirmation ("public search will error on X until you run migrate.php up"), let the user choose to proceed, then give the run command immediately after the deploy. If the window is unacceptable, the fix is to make the code tolerate the missing column, or deploy only the migration file first (a separate, earlier deploy of just that file), not to run the migration before it exists on the server.
 
 CRD only ever moves files over FTP — it never runs SQL against the live
 database. If the deploy range (`<deployedTag>..HEAD` on `deployBranch`, the
@@ -974,3 +989,7 @@ paths), and the `backups/`/`remotes/` directories — see the script's own
 docstring for the full exclusion list and reasoning. The zip's bundled README
 walks a teammate through setting `CRD_ROOT`/`REPOS_ROOT` and filling in their
 own config from the `sample_*` templates.
+
+## verify_deploy.py: lightweight verification when the CRD loop is throttled
+
+`scripts/verify_deploy.py --project <p> --goal <commit> [--base <commit>] [--files ...] [--move-tag]` downloads (read-only, ONE sequential FTP connection, polite delay) every file changed between the deployed tag and the goal and compares it byte-for-byte (CRLF-folded) with `git show <goal>:<path>`; exit 0 = all match, 1 = mismatch/missing, 2 = could not read (retry later, nothing claimed). Use it when `crd_deploy_loop.py` keeps printing "chunk preflight incomplete (0 of N rows read)": the loop's heavy preflight can be throttled while plain RETRs still work. After a clean run, move the singleton tag with `move_deployed_tag.py` (or pass `--move-tag`). It does not update the staging mirror branch that the loop updates after a successful deploy.
