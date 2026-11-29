@@ -329,6 +329,96 @@ def get_git_file_timestamp(repo_path, rel_path, commit_ref="HEAD"):
     except subprocess.CalledProcessError:
         return None
 
+def find_matching_ancestor_commit(repo_path, rel_path, remote_hash, remote_mtime_str):
+    """
+    If remote_hash matches an ancestor git commit of rel_path AND remote_mtime is older
+    than HEAD's latest commit timestamp for rel_path, return the short commit hash.
+    Returns None otherwise.
+    """
+    if not repo_path or not remote_hash or not remote_mtime_str:
+        return None
+    try:
+        remote_epoch = datetime.datetime.strptime(
+            remote_mtime_str[:19], "%Y-%m-%d %H:%M:%S"
+        ).replace(tzinfo=datetime.timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+    git_path = rel_path.replace('\\', '/')
+    if git_path.startswith('./'):
+        git_path = git_path[2:]
+
+    try:
+        log_res = subprocess.run(
+            ["git", "log", "--format=%H %ct", "HEAD", "--", git_path],
+            cwd=repo_path,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=True
+        )
+    except subprocess.CalledProcessError:
+        return None
+
+    lines = [ln.strip() for ln in log_res.stdout.splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+
+    try:
+        head_ts = int(lines[0].split()[1])
+    except (IndexError, ValueError):
+        return None
+
+    if remote_epoch >= head_ts:
+        return None
+
+    ancestors = []
+    for ln in lines[1:]:
+        parts = ln.split()
+        if parts:
+            ancestors.append(parts[0])
+    if not ancestors:
+        return None
+
+    spec_input = "".join(f"{c}:{git_path}\n" for c in ancestors).encode("utf-8")
+    try:
+        proc = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=repo_path,
+            input=spec_input,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=True
+        )
+    except subprocess.CalledProcessError:
+        return None
+
+    buf = proc.stdout
+    pos = 0
+    buf_len = len(buf)
+    idx = 0
+    while pos < buf_len and idx < len(ancestors):
+        nl = buf.find(b"\n", pos)
+        if nl == -1:
+            break
+        header = buf[pos:nl].decode("utf-8", errors="replace").strip()
+        pos = nl + 1
+        commit_sha = ancestors[idx]
+        idx += 1
+        if header.endswith(" missing"):
+            continue
+        parts = header.split()
+        if len(parts) < 3 or parts[1] != "blob":
+            continue
+        size = int(parts[2])
+        blob = buf[pos:pos + size]
+        pos += size + 1  # skip trailing LF after blob
+        norm = blob.replace(b'\r', b'').replace(b'\n', b'').replace(b' ', b'').replace(b'\t', b'')
+        if hashlib.md5(norm).hexdigest() == remote_hash:
+            return commit_sha[:7]
+
+    return None
+
 def resolve_git_commit(repo_path, commit_ref="HEAD"):
     """
     Resolve a ref (branch/tag/HEAD/short-sha) to its full 40-char commit SHA.
@@ -659,7 +749,12 @@ def compare_with_ftp(ftp_config_path, file_data_list, check_size_only=False, dep
                         status = "MATCH BASELINE"
                         details += " (Safe, matches baseline/commit/last-deploy)"
                     else:
-                        status = "DIFF HASH"
+                        matched_ancestor = find_matching_ancestor_commit(working_dir, rel_path, remote_hash, remote_mtime)
+                        if matched_ancestor:
+                            status = "MATCH BASELINE"
+                            details += f" (Safe, matches ancestor {matched_ancestor})"
+                        else:
+                            status = "DIFF HASH"
 
                 # Add Timestamps to Details
                 details += f"[L: {local_ts_display} {ts_op} R: {remote_mtime or 'N/A'}]"
@@ -861,6 +956,13 @@ def compare_with_ftp(ftp_config_path, file_data_list, check_size_only=False, dep
             for bk_path in conflict_backups:
                 print(f"- {bk_path}")
             print("-" * 60)
+            drift_marker = os.environ.get("CRD_DRIFT_MARKER")
+            if drift_marker:
+                try:
+                    with open(drift_marker, "w", encoding="utf-8") as mf:
+                        mf.write("1")
+                except OSError:
+                    pass
 
         print("-" * (col_width + 15 + 30 + 6))
         print("Summary:")
