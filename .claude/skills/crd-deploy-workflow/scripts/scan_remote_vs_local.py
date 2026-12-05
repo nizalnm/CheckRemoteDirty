@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Walk an entire remote FTP tree and reconcile it against local git, surfacing
-two different things CRD's own dirty-file-scoped diffing can't see on its own:
+three kinds of divergence from the current checkout:
 
   1. ORPHANS   — files that exist on the remote but that git has never heard of
                  at all (a teammate created them straight on the server). These
                  get pulled straight into the working dir; there's no local copy
                  to conflict with.
-  2. MODIFIED  — files git DOES track, where the remote's content is a genuine
-                 edit, not just a re-save with different line endings or
+  2. MODIFIED  — files git DOES track, where the remote's content is an unknown
+                 difference, not just a re-save with different line endings or
                  trailing whitespace. These are NEVER written straight to the
                  working file — that would risk silently clobbering local work,
                  exactly the failure mode merge-from-crd-backup exists to
@@ -18,6 +18,10 @@ two different things CRD's own dirty-file-scoped diffing can't see on its own:
                  three_way_merge.py) picks them up identically to a conflict
                  CRD found during an actual deploy attempt — nothing downstream
                  needs to know these were found proactively instead.
+  3. STALE     — tracked mismatches that exactly match reachable Git history
+                 after line-ending normalization. Report the commit/date without
+                 pulling, creating conflict backups, or overwriting the server.
+                 Uses the sibling merge-from-crd-backup skill's history matcher.
 
 "Genuine edit" uses CRD's own whitespace-agnostic comparison (strip \r, \n,
 space, tab, then compare) — the same normalization CRD's own DIFF HASH /
@@ -56,6 +60,7 @@ Options:
     --working-dir PATH  local git repo root to compare against
     --ref REF            git ref "tracked" is measured against (default: HEAD —
                           check out the mirror branch first, e.g. staging)
+    --history-ref REF    history to search for stale copies (default: --ref)
     --crd-root PATH      CRD install dir, for writing conflict backups in CRD's own
                           layout (default: $CRD_ROOT or C:\\www\\CheckRemoteDirty)
     --repo-name NAME      backups/<repo-name>/... folder name (default: basename of
@@ -83,6 +88,7 @@ import argparse
 import datetime
 import fnmatch
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -90,6 +96,7 @@ import subprocess
 import sys
 import time
 from ftplib import FTP_TLS, error_perm, error_temp
+from functools import lru_cache
 from pathlib import Path
 
 RETRYABLE_EXC = (ConnectionResetError, EOFError, OSError, error_temp)
@@ -250,8 +257,8 @@ def crd_normalize(data: bytes) -> bytes:
     """CRD's own whitespace-agnostic normalization: strip CR, LF, space, tab
     entirely before hashing/comparing. Kept identical to
     CheckRemoteDirty.py's calculate_file_hash_and_size() so a file this script
-    calls a genuine conflict is exactly the set CRD's own preflight would also
-    flag as DIFF HASH — no separate notion of "meaningfully different"."""
+    initially finds different is also different to CRD's preflight. The later
+    exact-history check separates stale versions from unrecognized edits."""
     return data.replace(b"\r", b"").replace(b"\n", b"").replace(b" ", b"").replace(b"\t", b"")
 
 
@@ -516,6 +523,30 @@ def git_range_paths(working_dir: str, range_spec: str) -> set[str]:
     return {line.replace("\\", "/") for line in r.stdout.decode("utf-8", errors="replace").splitlines() if line.strip()}
 
 
+@lru_cache(maxsize=1)
+def merge_history_module():
+    """Use the merge skill's exact history matcher; load it only for mismatches."""
+    path = Path(__file__).resolve().parents[2] / "merge-from-crd-backup/scripts/three_way_merge.py"
+    spec = importlib.util.spec_from_file_location("crd_merge_history", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def historical_match(working_dir: str, ref: str, rel: str, remote_bytes: bytes) -> dict | None:
+    """Match reachable history exactly apart from line endings, as the merge does.
+
+    Do not use CRD's whitespace-stripped hash here: a historical classification
+    must not hide an unknown edit merely because its whitespace was removed.
+    """
+    history = merge_history_module()
+    commit = history.find_exact_history(Path(working_dir), ref, rel, history.strip_cr(remote_bytes))
+    if commit is None:
+        return None
+    return {"history_commit": commit, "history_date": history.commit_date(Path(working_dir), commit),
+            "history_ref": ref}
+
+
 def guard_pull_checkout(working_dir: str, ref: str) -> str | None:
     """Refuse any pull mode unless the working tree is safe to write into:
     clean (no dirty/untracked files that a pull could clobber or entangle),
@@ -601,6 +632,9 @@ def main(argv=None):
     p.add_argument("--ftp-config", required=True)
     p.add_argument("--working-dir", required=True)
     p.add_argument("--ref", default="HEAD")
+    p.add_argument("--history-ref", default=None,
+                   help="search this ref's reachable file history for stale server copies "
+                        "(default: --ref); historical matches are reported, never pulled or merged")
     p.add_argument("--crd-root", default=os.environ.get("CRD_ROOT", r"C:\www\CheckRemoteDirty"))
     p.add_argument("--repo-name", default=None)
     p.add_argument("--baseline-ref", default=None)
@@ -663,6 +697,11 @@ def main(argv=None):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
         baseline_ref_resolved = r.stdout.decode().strip() if r.returncode == 0 else args.baseline_ref
 
+    history_ref = subprocess.run(
+        ["git", "rev-parse", "--verify", f"{args.history_ref or args.ref}^{{commit}}"],
+        cwd=working_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+    ).stdout.decode().strip()
+
     session = FtpSession(config, retries=args.retries, timeout=args.timeout)
     try:
         remote_files, walk_stats = walk_remote(session, remote_root, exclude=args.exclude,
@@ -689,6 +728,7 @@ def main(argv=None):
                 pulled.append(rel)
 
         modified = []
+        stale_remote = []
         pulled_modified = []
         missing_locally = []
         matched = 0
@@ -720,11 +760,26 @@ def main(argv=None):
 
             remote_mtime = get_remote_mtime(session, remote_path)
 
+            # Classify before either mirror replacement or conflict capture:
+            # an older known version contains no novel server content to merge.
+            history_error = None
+            try:
+                historical = historical_match(working_dir, history_ref, rel, remote_bytes)
+            except Exception as exc:
+                historical = None
+                history_error = f"{type(exc).__name__}: {exc}"
+                print(f"history check unavailable for {rel}; retaining as unresolved drift: "
+                      f"{history_error}", file=sys.stderr, flush=True)
+            if historical:
+                stale_remote.append({"rel_path": rel, "remote_mtime": remote_mtime,
+                                     "in_deploy_range": rel in deploy_range_paths, **historical})
+                continue
+
             # Mirror semantics: on the mirror checkout (guarded above), the
             # remote is the truth for any path the pending deploy doesn't
             # touch — replace and let the caller's commit record it. Git
             # history is the safety net here; no backup sidecar needed.
-            if args.pull_modified and rel not in deploy_range_paths:
+            if args.pull_modified and rel not in deploy_range_paths and not history_error:
                 local_path.write_bytes(remote_bytes)
                 pulled_modified.append({"rel_path": rel, "remote_mtime": remote_mtime})
                 continue
@@ -741,6 +796,7 @@ def main(argv=None):
             modified.append({
                 "rel_path": rel, "remote_mtime": remote_mtime,
                 "in_deploy_range": rel in deploy_range_paths, **written,
+                **({"history_error": history_error} if history_error else {}),
             })
     finally:
         session.quit()
@@ -753,13 +809,16 @@ def main(argv=None):
     # the walk) is used rather than "now" so a file touched partway through
     # this run - which may or may not have been caught depending on when the
     # walk reached it - is never treated as covered by this run's watermark.
-    safe_to_advance_watermark = not modified and not missing_locally
+    # Historical copies remain different from the mirror. Do not let a later
+    # mtime skip silently count them as current matches on the next scan.
+    safe_to_advance_watermark = not modified and not stale_remote and not missing_locally
     suggested_new_watermark = scan_started_at if safe_to_advance_watermark else None
 
     result = {
         "remote_root": remote_root,
         "ref": args.ref,
         "baseline_ref": baseline_ref_resolved,
+        "history_ref": history_ref,
         "remote_file_count": len(remote_files),
         "tracked_count": len(tracked),
         "matched_count": matched,
@@ -771,6 +830,7 @@ def main(argv=None):
         "pulled": pulled,
         "pulled_modified": pulled_modified,
         "modified": modified,
+        "stale_remote": stale_remote,
         "missing_locally": missing_locally,
         "walk_stats": walk_stats,
         "reconnects": session.reconnects,
@@ -809,7 +869,13 @@ def main(argv=None):
                   f"remote's version (mirror semantics - commit these)")
             for m in pulled_modified:
                 print(f"    {m['rel_path']}  (remote mtime {m['remote_mtime']})")
-        print(f"  {len(modified)} tracked file(s) genuinely modified on the server"
+        print(f"  {len(stale_remote)} stale server copy/copies matching reachable Git history (no merge needed)")
+        for m in stale_remote:
+            print(f"    {m['rel_path']} -> {m['history_commit'][:12]} ({m['history_date']})")
+        if stale_remote:
+            print("  Stale copies were not pulled, backed up as conflicts, or overwritten; "
+                  "refresh them only through an explicitly scoped deploy.")
+        print(f"  {len(modified)} tracked file(s) with unrecognized server content requiring review"
               + (" (deploy-collision paths - Stage 5 territory)" if args.pull_modified and modified else ""))
         for m in modified:
             range_note = "  [in deploy range]" if m.get("in_deploy_range") else ""
@@ -826,7 +892,7 @@ def main(argv=None):
             print(f"  clean run — safe to advance the watermark to {suggested_new_watermark} "
                   f"(stage1_gate.py --record-run --outcome clean --new-watermark {suggested_new_watermark})")
         else:
-            print("  not advancing the watermark — unresolved modified/missing-locally file(s) "
+            print("  not advancing the watermark — modified/stale/missing-locally file(s) "
                   "above still need checking next run too")
     return 0
 

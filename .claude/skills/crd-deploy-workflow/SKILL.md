@@ -1,6 +1,11 @@
 ---
 name: crd-deploy-workflow
-description: Drives the full CheckRemoteDirty (CRD)-based deploy pipeline for a git+FTP project — proactively reconciling the WHOLE remote tree against a mirror branch (e.g. "staging": both files a teammate created directly on the server AND tracked files someone edited on the server, filtered for real content changes vs. mere line-ending/whitespace noise), running a CRD preflight safety check from the project's actual deploy branch (which may be a separate dev branch, not the mirror), resolving every conflict found (proactively or by CRD) via the merge-from-crd-backup skill, deploying, and force-moving the project's singleton "last deployed" git tag to the new commit. Use this whenever the user asks to deploy a CRD-managed project (e.g. "deploy acmeapp", "deploy widgetco to staging", "push widgetco live"), asks to pull/sync/reconcile files that exist on the remote server but not in git or that were edited directly on the server ("pull orphaned files from X", "someone edited files directly on the server, get them into git", "check the remote for anything newer than local before I start", "I usually diff this with Beyond Compare first, do that"), asks what's pending or safe to deploy on a project ("what's pending deploy on acmeapp", "is widgetco safe to push"), or wants the "latest deployed" tag moved/checked. Also trigger when the user describes any piece of this pipeline without naming it — "run the safety check before I push", "merge in whatever the server has that we don't", "move the deployed tag to this commit" — as long as the project is one with a CRD workflow config. Do NOT use this for projects with no CRD config/no FTP deploy target, for plain git merges/deploys unrelated to CRD, or for resolving a single already-known conflict backup in isolation (that narrower job belongs to the merge-from-crd-backup skill directly).
+description: >-
+  Reconcile a CRD-managed FTP server with Git, classify stale historical copies
+  separately from unknown server edits, resolve conflicts, deploy, and update the
+  local deployed tag and mirror. Use for deploy requests, server drift/orphan
+  reconciliation, CRD preflight checks, and deployed-tag maintenance. Not for
+  projects without CRD configuration or isolated backup merges.
 ---
 
 # CRD deploy workflow
@@ -17,6 +22,10 @@ shouldn't need to know the eight steps by name to use this.
 **Read `merge-from-crd-backup`'s SKILL.md before Stage 5.** This skill calls
 into it rather than re-implementing 3-way merge logic — that skill owns the
 merge contract (modes, exit codes, report format) and is the authority on it.
+Stage 1 also imports that skill's existing exact-history matcher from the
+sibling `merge-from-crd-backup/scripts/three_way_merge.py`; keep both skills
+installed together. If that lookup fails, the scan retains the file as
+unresolved drift and never pull-replaces it.
 
 ## Setup: one config file per project
 
@@ -252,7 +261,7 @@ its `state` object — `null` until the first watermark-advancing run) as
 `--mtime-cutoff` on every Stage 1 invocation once it's non-null. After the
 scan, only advance the watermark when it left nothing unresolved — pass its
 own `suggested_new_watermark` field (present only on such a run; `null` if
-any `modified`/`missing_locally` entries remain) to
+any `modified`/`stale_remote`/`missing_locally` entries remain) to
 `stage1_gate.py --record-run --outcome clean --new-watermark <value>`, per
 the paragraph above. Never invent or advance the watermark by hand
 (`date`, "now", etc.) — always the value the scan itself reports, since it's
@@ -260,15 +269,20 @@ computed from *when the scan started*, not when it finished, which is what
 makes the safety argument (a file touched mid-scan is never wrongly treated
 as covered) hold.
 
-The server can diverge from git in two different ways, and CRD's own diffing
+The server can diverge from git in three different ways, and CRD's own diffing
 only ever catches files git already knows to be dirty — it can't see either of
 these on its own:
 
 - **Orphans** — a file exists on the remote that git has never heard of at
   all (a teammate created it straight on the server).
 - **Modified** — a file git *does* track, but the remote's copy is a real
-  edit — not just a re-save with different line endings or trailing
-  whitespace, the kind of noise a plain byte diff would wrongly flag.
+  difference that does not match the searched Git history. Treat it as
+  unrecognized server content requiring review, not proof of a teammate edit.
+- **Stale server copy** — a tracked file differs from the current checkout
+  but exactly matches a reachable historical version after line-ending
+  normalization. Report its commit and date separately in `stale_remote`;
+  there is no new server content to merge. Do not pull-replace the mirror,
+  create a conflict backup, or overwrite the server merely because it is stale.
 
 ```bash
 python <this skill>/scripts/scan_remote_vs_local.py --ftp-config <ftpConfig> --working-dir <workingDir> --ref <mirrorBranch> --baseline-ref <deployedTag> --mtime-cutoff <mtimeWatermark> --exclude "<pattern>" ...
@@ -288,6 +302,19 @@ this is what makes the "later modified timestamp" case tractable via plain
 FTP instead of needing a tool like Beyond Compare specifically — any FTP
 access is enough, because the noise-filtering is CRD's normalization, not a
 feature of any particular diff client.
+
+For each remaining tracked mismatch, the scan searches the file's history
+reachable from `--ref` (the mirror branch by default), using the merge skill's
+`find_exact_history()` helper. `--history-ref <ref>` explicitly selects another
+history, such as the deploy branch when needed. The ref is resolved once per
+scan; unrelated branches and remote timestamps alone do not prove staleness.
+History matching normalizes line endings only, preserving spaces and tabs.
+It runs only for content mismatches, and the helper is loaded once per process.
+JSON and text reports separate current matches, stale copies, and unrecognized
+edits. Stale copies keep `suggested_new_watermark` null so subsequent scans
+cannot silently count them as current matches via the mtime shortcut. Refresh
+stale server files only through a separately scoped CRD deploy when requested;
+do not expand the current deployment automatically to include them.
 
 **This stage does a full recursive directory listing of the remote host,**
 which is a much chattier conversation than CRD's own preflight (which only
@@ -319,6 +346,8 @@ python <this skill>/scripts/scan_remote_vs_local.py --ftp-config <ftpConfig> --w
   protect by construction (all local development enters through
   `deployBranch`), so no merge and no backup sidecar is needed: the commit
   in Stage 2 is the versioned record, git history is the safety net.
+- **Historical matches** are classified before either pull mode or conflict
+  capture; `--pull-modified` never replaces the mirror with a stale copy.
 - **Exception, enforced by `--deploy-range`:** any modified path that also
   appears in the pending deploy diff is *not* pull-replaced — it gets a
   CRD-format conflict backup instead, because that file needs Stage 5's
@@ -348,11 +377,10 @@ twice.
 works — without `--pull-*` flags the script never writes to the working
 dir; modified files just produce conflict backups under
 `<CRD_ROOT>/backups/<repo>/...` in CRD's own format, which Stage 5 can act
-on regardless of what's checked out. Two caveats when scanning from the
-`deployBranch` checkout: the "modified" list will include deploy-ahead noise
-(local simply newer than the mirror — classify against the baseline tag
-before reading entries as teammate edits), and the backups are inert until
-something applies them — don't treat a backup as "handled".
+on regardless of what's checked out. When scanning from the `deployBranch`
+checkout, known older versions go into `stale_remote`; content not reachable
+from the selected history remains in `modified` for review. Backups are inert
+until something applies them — don't treat a backup as "handled".
 
 If Stage 1 pulled nothing, there's nothing to commit in Stage 2. If it found
 no modified files either, Stage 4's preflight should come back clean.
